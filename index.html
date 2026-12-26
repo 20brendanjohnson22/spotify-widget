@@ -132,6 +132,28 @@
   .login .steps .secondary{background:var(--card-2);color:var(--ink);border:1px solid var(--ink-faint)}
   #auth-message{color:#ffaaaa;overflow-wrap:anywhere}
   #auth-message:empty{display:none}
+
+  .search-toggle{border:1px solid var(--ink-faint);border-radius:999px;background:var(--card);color:var(--ink);padding:9px 14px;font:700 13px var(--sans);cursor:pointer;white-space:nowrap}
+  .search-toggle:hover,.search-toggle:focus-visible{border-color:var(--green)}
+  .controls{flex-wrap:wrap}
+  .search-panel{position:absolute;inset:0;z-index:5;background:var(--bg);display:flex;flex-direction:column;padding:clamp(10px,2.5vmin,25px);gap:12px;overflow:hidden}
+  .search-head{display:flex;align-items:center;gap:12px}
+  .search-head h1{font:900 clamp(19px,3.5vmin,34px) var(--sans);margin:0;flex:1}
+  .search-form{display:flex;gap:8px}
+  .search-form input{flex:1;min-width:0;background:var(--card-2);border:1px solid var(--ink-faint);color:var(--ink);font:500 15px var(--sans);padding:10px 12px;border-radius:6px}
+  .search-form input:focus{outline:2px solid var(--green)}
+  .search-form button{background:var(--green);color:#000;border-color:var(--green)}
+  .search-results{flex:1;min-height:0;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));align-content:start;gap:8px}
+  .search-result{width:100%;min-width:0;display:flex;gap:10px;align-items:center;padding:8px;background:var(--card);border:1px solid var(--ink-faint);border-radius:6px;color:var(--ink);cursor:pointer;text-align:left}
+  .search-result:hover,.search-result:focus-visible{border-color:var(--green);background:var(--card-2)}
+  .search-result:disabled{opacity:.55;cursor:default}
+  .search-thumb{width:44px;height:44px;flex:0 0 44px;object-fit:cover;background:var(--card-2);border-radius:3px}
+  .search-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:3px}
+  .search-meta strong,.search-meta small{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+  .search-meta strong{font:700 14px var(--sans)}
+  .search-meta small{font:500 11px var(--sans);color:var(--ink-dim)}
+  .search-play{font-size:18px;color:var(--green)}
+  .search-status{font:500 12px var(--mono);color:var(--ink-dim);min-height:1em;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
@@ -186,14 +208,27 @@
       <button class="btn" id="prev" title="Previous">⏮</button>
       <button class="btn play" id="play" title="Play / Pause">▶</button>
       <button class="btn" id="next" title="Next">⏭</button>
+      <button class="search-toggle" id="search-open" title="Search songs">⌕ Search</button>
       <span class="device"><span id="device-name" class="live">—</span></span>
     </div>
   </div>
 </div>
 
+<section class="search-panel" id="search-panel" hidden aria-label="Search songs">
+  <div class="search-head">
+    <h1>Search songs</h1>
+    <button class="search-toggle" id="search-back" type="button">← Now playing</button>
+  </div>
+  <form class="search-form" id="search-form">
+    <input type="search" id="search-input" aria-label="Song or artist" placeholder="Song or artist" maxlength="200" autocomplete="off" required>
+    <button class="search-toggle" type="submit" id="search-submit">Search</button>
+  </form>
+  <p class="search-status" id="search-status" role="status">Search by song name or artist.</p>
+  <div class="search-results" id="search-results"></div>
+</section>
 <div class="err" id="err" hidden></div>
 <div class="status">
-  <span id="status-text">—</span> <span>v3</span>
+  <span id="status-text">—</span> <span>v4</span>
   <a id="logout-link" style="display:none">logout</a>
 </div>
 
@@ -224,6 +259,7 @@ const STORAGE = {
 const $ = (id) => document.getElementById(id);
 let token = null;
 let refreshInProgress = null;
+let rateLimitUntil = 0;
 let pending = null;
 let pollTimer = null;
 let progressStarted = false;
@@ -389,6 +425,7 @@ async function ensureFreshToken() {
 }
 
 async function sp(path, opts = {}, retry = true) {
+  if (Date.now() < rateLimitUntil) throw new Error("Spotify rate limit: try again in " + Math.ceil((rateLimitUntil-Date.now())/1000) + " seconds.");
   if (!token || Number(localStorage.getItem(STORAGE.expires) || 0) <= Date.now() + 60000) {
     const ok = await ensureFreshToken();
     if (!ok) throw new Error("Connect to Spotify first.");
@@ -411,7 +448,16 @@ async function sp(path, opts = {}, retry = true) {
   if (response.status === 204) return null;
   if (!response.ok) {
     const body = await response.text();
-    throw new Error(`${response.status}: ${body || response.statusText}`);
+    let message = body || response.statusText;
+    try { message = JSON.parse(body).error?.message || message; } catch {}
+    if (response.status === 429) {
+      const seconds = Math.max(1, Number(response.headers.get("Retry-After")) || 30);
+      rateLimitUntil = Date.now() + seconds * 1000;
+      message = "Spotify rate limit: try again in " + seconds + " seconds.";
+    }
+    const error = new Error(response.status + ": " + message);
+    error.status = response.status;
+    throw error;
   }
 
   const body = await response.text();
@@ -435,6 +481,7 @@ async function copyField(field, status) {
 function showLogin(message = "") {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   $("login").hidden = false;
+  $("search-panel").hidden = true;
   $("player").hidden = true;
   $("callback").hidden = true;
   $("setup").hidden = false;
@@ -530,6 +577,8 @@ let device = null;
 let disallows = {};
 let pollInProgress = null;
 let commandInProgress = false;
+let currentTrackUri = null;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function setControls() {
   const restricted = device?.is_restricted === true;
@@ -572,6 +621,7 @@ async function poll() {
       lastPollAt = Date.now();
 
       const item = data?.item;
+      currentTrackUri = item?.uri || (item?.type === "track" && item?.id ? "spotify:track:" + item.id : null);
       const kind = item?.type || data?.currently_playing_type;
       const isEpisode = kind === "episode";
       durationMs = Math.max(0, Number(item?.duration_ms) || 0);
@@ -629,7 +679,26 @@ async function runCommand(id) {
     const path = id === "play" ? (isPlaying ? "/me/player/pause" : "/me/player/play") :
       (id === "next" ? "/me/player/next" : "/me/player/previous");
     const target = device?.id ? "?device_id=" + encodeURIComponent(device.id) : "";
-    await sp(path + target, {method: id === "play" ? "PUT" : "POST"});
+    const desiredPlaying = !isPlaying;
+    const expectedDeviceId = device?.id;
+    try {
+      await sp(path + target, {method: id === "play" ? "PUT" : "POST"});
+    } catch (error) {
+      // Some Spotify clients report 403 even when the pause/resume actually succeeds.
+      // Only suppress that error if a fresh state read confirms the requested result.
+      if (id !== "play" || error.status !== 403) throw error;
+      let confirmed = false;
+      for (const delay of [450, 850]) {
+        await sleep(delay);
+        await poll();
+        if (playbackKnown && isPlaying === desiredPlaying &&
+            (!expectedDeviceId || device?.id === expectedDeviceId)) {
+          confirmed = true; break;
+        }
+      }
+      if (!confirmed) throw error;
+      setErr("");
+    }
   } catch (error) {
     setErr(error.message);
   } finally {
@@ -642,6 +711,87 @@ async function runCommand(id) {
 $("play").onclick = () => runCommand("play");
 $("next").onclick = () => runCommand("next");
 $("prev").onclick = () => runCommand("prev");
+
+// Catalog search. Results are metadata only; playback remains in the user's Spotify app.
+let searchSequence = 0;
+let selectingTrack = false;
+const searchPanel = $("search-panel");
+$("search-open").onclick = () => {
+  searchPanel.hidden = false;
+  $("search-input").focus();
+};
+$("search-back").onclick = () => {searchPanel.hidden = true;};
+$("search-form").onsubmit = async event => {
+  event.preventDefault();
+  const query = $("search-input").value.trim();
+  if (!query) return;
+  const sequence = ++searchSequence;
+  $("search-submit").disabled = true;
+  $("search-results").replaceChildren();
+  $("search-status").textContent = "Searching…";
+  try {
+    const data = await sp("/search?" + new URLSearchParams({q:query,type:"track",limit:"10"}).toString());
+    if (sequence !== searchSequence) return;
+    const tracks = (data?.tracks?.items || []).filter(track => track &&
+      /^spotify:track:[A-Za-z0-9]+$/.test(track.uri || "") && track.is_playable !== false);
+    $("search-status").textContent = tracks.length ? "Tap a song to play it." : "No playable songs found.";
+    for (const track of tracks) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "search-result";
+      const image = document.createElement("img");
+      image.className = "search-thumb"; image.alt = "";
+      const url = track.album?.images?.[0]?.url;
+      if (url) {
+        try { const parsed = new URL(url); if (parsed.protocol === "https:") image.src = parsed.href; } catch {}
+      }
+      const meta = document.createElement("span"); meta.className = "search-meta";
+      const title = document.createElement("strong");
+      title.textContent = track.name || "Untitled";
+      const artist = document.createElement("small");
+      artist.textContent = (track.artists || []).map(a => a.name).filter(Boolean).join(", ");
+      meta.append(title,artist);
+      const icon = document.createElement("span"); icon.className = "search-play"; icon.textContent = "▶";
+      button.append(image,meta,icon);
+      button.onclick = () => playSelectedTrack(track,button);
+      $("search-results").append(button);
+    }
+  } catch (error) {
+    if (sequence === searchSequence) $("search-status").textContent = error.message;
+  } finally {
+    if (sequence === searchSequence) $("search-submit").disabled = false;
+  }
+};
+
+async function playSelectedTrack(track,button) {
+  if (selectingTrack || commandInProgress) return;
+  selectingTrack = true; commandInProgress = true;
+  setControls(); button.disabled = true;
+  $("search-status").textContent = "Starting " + track.name + "…";
+  try {
+    await poll();
+    if (!device?.id && !playbackKnown) throw new Error("Open Spotify and start playing on your desktop first.");
+    if (device?.is_restricted) throw new Error("This Spotify device does not allow API controls.");
+    const expectedDevice = device?.id;
+    const target = expectedDevice ? "?device_id=" + encodeURIComponent(expectedDevice) : "";
+    try {
+      await sp("/me/player/play" + target, {method:"PUT",body:JSON.stringify({uris:[track.uri]})});
+    } catch(error) {
+      if (error.status !== 403) throw error;
+      await sleep(600); await poll();
+      if (!playbackKnown || !isPlaying || currentTrackUri !== track.uri ||
+          (expectedDevice && device?.id !== expectedDevice)) throw error;
+    }
+    searchPanel.hidden = true;
+    setErr("");
+    $("search-status").textContent = "Tap a song to play it.";
+  } catch (error) {
+    $("search-status").textContent = error.message;
+  } finally {
+    selectingTrack = false; commandInProgress = false; button.disabled = false;
+    setControls(); setTimeout(poll,500);
+  }
+}
 
 $("logout-link").onclick = () => {
   clearAuth();
