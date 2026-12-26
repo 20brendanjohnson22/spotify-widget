@@ -228,7 +228,7 @@
 </section>
 <div class="err" id="err" hidden></div>
 <div class="status">
-  <span id="status-text">—</span> <span>v4</span>
+  <span id="status-text">—</span> <span>v5</span>
   <a id="logout-link" style="display:none">logout</a>
 </div>
 
@@ -460,10 +460,15 @@ async function sp(path, opts = {}, retry = true) {
     throw error;
   }
 
+  // Playback commands report success via HTTP status, not required JSON.
+  // Do not decode a successful PUT/POST/DELETE as track metadata.
+  const method = (opts.method || "GET").toUpperCase();
+  if (method !== "GET") return null;
+
   const body = await response.text();
   if (!body.trim()) return null;
   try { return JSON.parse(body); }
-  catch { throw new Error("Spotify returned an unexpected response format."); }
+  catch { throw new Error("Spotify " + path.split("?")[0] + " returned non-JSON data (HTTP " + response.status + ")."); }
 }
 
 async function copyField(field, status) {
@@ -683,6 +688,7 @@ async function runCommand(id) {
     const expectedDeviceId = device?.id;
     try {
       await sp(path + target, {method: id === "play" ? "PUT" : "POST"});
+      setErr("");
     } catch (error) {
       // Some Spotify clients report 403 even when the pause/resume actually succeeds.
       // Only suppress that error if a fresh state read confirms the requested result.
