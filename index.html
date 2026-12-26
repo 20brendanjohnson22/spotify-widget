@@ -154,6 +154,22 @@
   .search-meta small{font:500 11px var(--sans);color:var(--ink-dim)}
   .search-play{font-size:18px;color:var(--green)}
   .search-status{font:500 12px var(--mono);color:var(--ink-dim);min-height:1em;overflow-wrap:anywhere}
+
+  /* In-widget keyboard: every key directly edits the search input. */
+  .search-form .keyboard-toggle{background:var(--card-2);color:var(--ink);border-color:var(--ink-faint)}
+  .search-form .keyboard-toggle[aria-pressed="true"]{border-color:var(--green);color:var(--green)}
+  .virtual-keyboard{flex:none;width:min(100%,820px);align-self:center;display:grid;gap:5px;padding:7px;background:#111;border:1px solid var(--ink-faint);border-radius:10px;user-select:none;-webkit-user-select:none}
+  .key-row{display:flex;justify-content:center;gap:5px;min-width:0}
+  .key{flex:1;min-width:0;max-width:76px;height:clamp(30px,7.2vh,54px);background:#252525;color:var(--ink);border:1px solid #393939;border-radius:5px;font:700 clamp(13px,2.8vmin,20px) var(--sans);padding:0 2px;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+  .key:hover,.key:focus-visible{border-color:var(--green)}
+  .key:active{background:#3a3a3a;transform:translateY(1px)}
+  .key.special{flex:1.4;max-width:112px;background:#343434;font-size:clamp(11px,2.2vmin,15px)}
+  .key.space{flex:4;max-width:290px}
+  .key.search-key{flex:1.8;max-width:140px;background:var(--green);border-color:var(--green);color:#000}
+  .key[aria-pressed="true"]{border-color:var(--green);color:var(--green)}
+  .key:disabled{opacity:.45;cursor:default}
+  @media(max-width:420px){.virtual-keyboard{gap:3px;padding:5px}.key-row{gap:3px}.key{max-width:none;font-size:12px}.key.special{font-size:10px}.search-form{gap:4px}.search-form .search-toggle{padding:8px 6px;font-size:12px}}
+  @media(max-height:330px){.search-panel{gap:5px;overflow-y:auto}.search-head h1{font-size:18px}.search-head .search-toggle,.search-form .search-toggle{padding:6px 9px}.search-form input{padding:6px 8px}.virtual-keyboard{gap:3px;padding:4px}.key-row{gap:3px}.key{height:30px}.search-results{flex:1 0 auto;min-height:48px;overflow-y:visible}}
 </style>
 </head>
 <body>
@@ -221,14 +237,16 @@
   </div>
   <form class="search-form" id="search-form">
     <input type="search" id="search-input" aria-label="Song or artist" placeholder="Song or artist" maxlength="200" autocomplete="off" required>
+    <button class="search-toggle keyboard-toggle" type="button" id="keyboard-toggle" aria-pressed="false" aria-controls="virtual-keyboard" title="Toggle touchscreen keyboard">⌨ Keys</button>
     <button class="search-toggle" type="submit" id="search-submit">Search</button>
   </form>
+  <div class="virtual-keyboard" id="virtual-keyboard" role="group" aria-label="Touchscreen keyboard" hidden></div>
   <p class="search-status" id="search-status" role="status">Search by song name or artist.</p>
   <div class="search-results" id="search-results"></div>
 </section>
 <div class="err" id="err" hidden></div>
 <div class="status">
-  <span id="status-text">—</span> <span>v5</span>
+  <span id="status-text">—</span> <span>v6</span>
   <a id="logout-link" style="display:none">logout</a>
 </div>
 
@@ -722,15 +740,96 @@ $("prev").onclick = () => runCommand("prev");
 let searchSequence = 0;
 let selectingTrack = false;
 const searchPanel = $("search-panel");
+const searchInput = $("search-input");
+const keyboard = $("virtual-keyboard");
+let keyboardMode = "letters";
+let keyboardShift = false;
+
+function showKeyboard(show) {
+  keyboard.hidden = !show;
+  $("keyboard-toggle").setAttribute("aria-pressed", String(show));
+  if (show) renderKeyboard();
+}
+
+function editSearch(key) {
+  const value = searchInput.value;
+  // No keyboard focus or synthesized keyboard event is required in iCUE.
+  let start = typeof searchInput.selectionStart === "number" ? searchInput.selectionStart : value.length;
+  let end = typeof searchInput.selectionEnd === "number" ? searchInput.selectionEnd : start;
+  start = Math.min(start,value.length); end = Math.min(end,value.length);
+  if (key === "clear") { searchInput.value = ""; start = 0; }
+  else if (key === "backspace") {
+    if (start === end && start > 0) {
+      const prior = Array.from(value.slice(0,start)).pop() || "";
+      start -= prior.length;
+    }
+    searchInput.value = value.slice(0,start) + value.slice(end);
+  } else {
+    const char = key === "space" ? " " : key;
+    if (value.length - (end-start) + char.length > 200) return;
+    searchInput.value = value.slice(0,start) + char + value.slice(end);
+    start += char.length;
+  }
+  // Keep the cursor position if supported, while still working without focus.
+  try { searchInput.setSelectionRange(start,start); } catch {}
+  if (keyboardMode === "letters" && keyboardShift && key.length === 1) {
+    keyboardShift = false; renderKeyboard();
+  }
+}
+
+function renderKeyboard() {
+  keyboard.replaceChildren();
+  const letterRows = ["qwertyuiop","asdfghjkl","zxcvbnm"];
+  const symbolRows = ["1234567890","@#$%&*()-","_+=/?!.,:'"];
+  const rows = keyboardMode === "letters" ? letterRows : symbolRows;
+  function addRow(keys) {
+    const row = document.createElement("div"); row.className = "key-row";
+    for (const spec of keys) {
+      const btn = document.createElement("button");
+      btn.type = "button"; btn.className = "key" + (spec.style ? " " + spec.style : "");
+      btn.textContent = spec.label;
+      btn.setAttribute("aria-label",spec.aria || spec.label);
+      if (spec.pressed !== undefined) btn.setAttribute("aria-pressed",String(spec.pressed));
+      // Preserve the input selection on desktop; touch/click still activates the key.
+      btn.onmousedown = event => event.preventDefault();
+      btn.onclick = spec.action || (() => editSearch(spec.value));
+      row.append(btn);
+    }
+    keyboard.append(row);
+  }
+  for (const chars of rows) {
+    addRow(Array.from(chars).map(c => {
+      const ch = keyboardMode === "letters" && keyboardShift ? c.toUpperCase() : c;
+      return {label:ch,value:ch};
+    }));
+  }
+  const shiftOrMode = keyboardMode === "letters" ? {
+    label:"Shift",style:"special",aria:"Shift",pressed:keyboardShift,
+    action:()=>{keyboardShift=!keyboardShift;renderKeyboard();}
+  } : {label:"ABC",style:"special",action:()=>{keyboardMode="letters";keyboardShift=false;renderKeyboard();}};
+  addRow([
+    shiftOrMode,
+    ...(keyboardMode === "letters" ? [{label:"123",style:"special",action:()=>{keyboardMode="symbols";renderKeyboard();}}] : []),
+    {label:"Space",value:"space",style:"special space"},
+    {label:"⌫",aria:"Backspace",value:"backspace",style:"special"},
+    {label:"Clear",value:"clear",style:"special"},
+    {label:"Search",style:"search-key",action:()=>submitSearch()}
+  ]);
+}
+$("keyboard-toggle").onclick = () => showKeyboard(keyboard.hidden);
 $("search-open").onclick = () => {
   searchPanel.hidden = false;
-  $("search-input").focus();
+  showKeyboard(true);
+  searchInput.focus();
 };
-$("search-back").onclick = () => {searchPanel.hidden = true;};
-$("search-form").onsubmit = async event => {
-  event.preventDefault();
-  const query = $("search-input").value.trim();
-  if (!query) return;
+$("search-back").onclick = () => { searchPanel.hidden = true; };
+$("search-form").onsubmit = event => { event.preventDefault(); return submitSearch(); };
+
+async function submitSearch() {
+  const query = searchInput.value.trim();
+  if (!query || $("search-submit").disabled) return;
+  // Hide keys so the results have the full screen.
+  showKeyboard(false);
   const sequence = ++searchSequence;
   $("search-submit").disabled = true;
   $("search-results").replaceChildren();
@@ -767,7 +866,7 @@ $("search-form").onsubmit = async event => {
   } finally {
     if (sequence === searchSequence) $("search-submit").disabled = false;
   }
-};
+}
 
 async function playSelectedTrack(track,button) {
   if (selectingTrack || commandInProgress) return;
