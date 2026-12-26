@@ -118,6 +118,8 @@
   .status a{color:var(--green);cursor:pointer;margin-left:1em}
 
   [hidden]{display:none!important}
+  .btn:disabled{opacity:.4;cursor:not-allowed;transform:none}
+  .btn:disabled:hover{background:transparent;border-color:var(--ink-faint)}
   .login{justify-content:safe center;overflow:auto;padding:12px 18px;gap:8px}
   .login h1{font-size:clamp(20px,4vmin,42px)}
   .login .steps{padding:12px;display:grid;gap:8px}
@@ -191,7 +193,7 @@
 
 <div class="err" id="err" hidden></div>
 <div class="status">
-  <span id="status-text">—</span>
+  <span id="status-text">—</span> <span>v3</span>
   <a id="logout-link" style="display:none">logout</a>
 </div>
 
@@ -412,8 +414,10 @@ async function sp(path, opts = {}, retry = true) {
     throw new Error(`${response.status}: ${body || response.statusText}`);
   }
 
-  const contentType = response.headers.get("content-type") || "";
-  return contentType.includes("json") ? response.json() : null;
+  const body = await response.text();
+  if (!body.trim()) return null;
+  try { return JSON.parse(body); }
+  catch { throw new Error("Spotify returned an unexpected response format."); }
 }
 
 async function copyField(field, status) {
@@ -521,51 +525,86 @@ let progressMs = 0;
 let durationMs = 0;
 let isPlaying = false;
 let lastPollAt = 0;
+let playbackKnown = false;
+let device = null;
+let disallows = {};
+let pollInProgress = null;
+let commandInProgress = false;
+
+function setControls() {
+  const restricted = device?.is_restricted === true;
+  const pauseOrResume = isPlaying ? "pausing" : "resuming";
+  const choices = [["play",pauseOrResume],["next","skipping_next"],["prev","skipping_prev"]];
+  for (const [id, action] of choices) {
+    const btn = $(id);
+    btn.disabled = commandInProgress || !playbackKnown || restricted || disallows[action] === true;
+    if (restricted || disallows[action] === true) btn.title = "Unavailable in this Spotify playback context";
+    else btn.title = id === "play" ? (isPlaying ? "Pause" : "Play") : (id === "next" ? "Next" : "Previous");
+  }
+  $("play").textContent = isPlaying ? "⏸" : "▶";
+}
 
 async function poll() {
-  try {
-    const data = await sp("/me/player");
-    if (!data || !data.item) {
-      progressMs = durationMs = lastPollAt = 0;
+  if (pollInProgress) return pollInProgress;
+  pollInProgress = (async () => {
+    try {
+      // Explicitly request podcast episodes as well as music.
+      let data = await sp("/me/player?additional_types=track,episode");
+      if (!data?.item) {
+        // Some contexts return metadata only on the currently-playing endpoint.
+        try {
+          const current = await sp("/me/player/currently-playing?additional_types=track,episode");
+          if (current && (current.item || !data)) {
+            data = {...data, ...current, device: data?.device || current.device,
+              actions: data?.actions || current.actions};
+          }
+        } catch (e) {
+          if (!data) throw e;
+        }
+      }
+
+      // The playback state and metadata are independent.
+      playbackKnown = typeof data?.is_playing === "boolean";
+      isPlaying = data?.is_playing === true;
+      device = data?.device || null;
+      disallows = data?.actions?.disallows || {};
+      progressMs = Math.max(0, Number(data?.progress_ms) || 0);
+      lastPollAt = Date.now();
+
+      const item = data?.item;
+      const kind = item?.type || data?.currently_playing_type;
+      const isEpisode = kind === "episode";
+      durationMs = Math.max(0, Number(item?.duration_ms) || 0);
+      if (durationMs) progressMs = Math.min(progressMs, durationMs);
+      $("kicker").textContent = !playbackKnown ? "Not playing" : isPlaying ? "Now playing" : "Paused";
+      $("track").textContent = item?.name || (playbackKnown ?
+        (isEpisode ? "Podcast episode" : "Content unavailable") : "—");
+      $("artist").textContent = isEpisode ? (item?.show?.publisher || item?.show?.name || "") :
+        (item?.artists || []).map(a => a.name).filter(Boolean).join(", ");
+      $("album").textContent = isEpisode ? (item?.show?.name || (item ? "" : "Episode details not provided by Spotify")) :
+        (item?.album?.name || (playbackKnown && !item ? "Metadata not provided by Spotify" : ""));
+      const imageUrl = isEpisode ? (item?.images?.[0]?.url || item?.show?.images?.[0]?.url) : item?.album?.images?.[0]?.url;
+      let safeImage = "";
+      if (imageUrl) {
+        try { const image = new URL(imageUrl); if (image.protocol === "https:") safeImage = image.href; } catch {}
+      }
+      $("art").style.backgroundImage = safeImage ? `url("${safeImage}")` : "";
+      $("bar").style.width = (durationMs ? Math.min(100, progressMs / durationMs * 100) : 0) + "%";
+      $("t-cur").textContent = playbackKnown ? fmtTime(progressMs) : "0:00";
+      $("t-tot").textContent = durationMs ? fmtTime(durationMs) : "—";
+      $("device-name").textContent = device?.name || (playbackKnown ? "Active device" : "No device");
+      $("status-text").textContent = !playbackKnown ? "Idle" : !item ? "Metadata unavailable" : (isPlaying ? "Live · Spotify" : "Paused");
+      setControls();
+    } catch (error) {
+      playbackKnown = false;
       isPlaying = false;
-      $("kicker").textContent = "Not playing";
-      $("track").textContent = "—";
-      $("artist").textContent = "—";
-      $("album").textContent = "—";
-      $("art").style.backgroundImage = "";
-      $("bar").style.width = "0%";
-      $("t-cur").textContent = "0:00";
-      $("t-tot").textContent = "0:00";
-      $("device-name").textContent = "no device";
-      $("play").textContent = "▶";
-      $("status-text").textContent = "idle";
-      return;
+      setControls();
+      setErr(error.message);
+      $("status-text").textContent = "API error";
     }
-
-    const item = data.item;
-    $("kicker").textContent = data.is_playing ? "Now playing" : "Paused";
-    $("track").textContent = item.name || "—";
-    $("artist").textContent = (item.artists || []).map(a => a.name).join(", ");
-    $("album").textContent = item.album?.name || "";
-
-    const imageUrl = item.album?.images?.[0]?.url;
-    $("art").style.backgroundImage = imageUrl ? `url("${imageUrl}")` : "";
-
-    durationMs = item.duration_ms || 0;
-    progressMs = data.progress_ms || 0;
-    isPlaying = Boolean(data.is_playing);
-    lastPollAt = Date.now();
-
-    $("bar").style.width = (durationMs ? Math.min(100, progressMs / durationMs * 100) : 0) + "%";
-    $("t-cur").textContent = fmtTime(progressMs);
-    $("t-tot").textContent = fmtTime(durationMs);
-    $("device-name").textContent = data.device?.name || "—";
-    $("play").textContent = isPlaying ? "⏸" : "▶";
-    $("status-text").textContent = isPlaying ? "live · spotify" : "paused";
-  } catch (error) {
-    setErr(error.message);
-    $("status-text").textContent = "error";
-  }
+  })();
+  try { return await pollInProgress; }
+  finally { pollInProgress = null; }
 }
 
 function tickProgress() {
@@ -577,32 +616,32 @@ function tickProgress() {
   requestAnimationFrame(tickProgress);
 }
 
-$("play").onclick = async () => {
+async function runCommand(id) {
+  if (commandInProgress) return;
+  commandInProgress = true;
+  setControls();
   try {
-    await sp(isPlaying ? "/me/player/pause" : "/me/player/play", { method: "PUT" });
-    setTimeout(poll, 500);
+    // Refresh before choosing pause or resume so the command is not stale.
+    await poll();
+    if (!playbackKnown) throw new Error("Spotify has not reported an active playback session.");
+    const action = id === "play" ? (isPlaying ? "pausing" : "resuming") : id === "next" ? "skipping_next" : "skipping_prev";
+    if (device?.is_restricted || disallows[action]) throw new Error("Spotify does not allow this action in the current playback context.");
+    const path = id === "play" ? (isPlaying ? "/me/player/pause" : "/me/player/play") :
+      (id === "next" ? "/me/player/next" : "/me/player/previous");
+    const target = device?.id ? "?device_id=" + encodeURIComponent(device.id) : "";
+    await sp(path + target, {method: id === "play" ? "PUT" : "POST"});
   } catch (error) {
     setErr(error.message);
-  }
-};
-
-$("next").onclick = async () => {
-  try {
-    await sp("/me/player/next", { method: "POST" });
+  } finally {
+    // Actual server state remains authoritative even when a command fails.
+    commandInProgress = false;
+    setControls();
     setTimeout(poll, 500);
-  } catch (error) {
-    setErr(error.message);
   }
-};
-
-$("prev").onclick = async () => {
-  try {
-    await sp("/me/player/previous", { method: "POST" });
-    setTimeout(poll, 500);
-  } catch (error) {
-    setErr(error.message);
-  }
-};
+}
+$("play").onclick = () => runCommand("play");
+$("next").onclick = () => runCommand("next");
+$("prev").onclick = () => runCommand("prev");
 
 $("logout-link").onclick = () => {
   clearAuth();
@@ -611,6 +650,7 @@ $("logout-link").onclick = () => {
 
 function startPlayer() {
   showPlayer();
+  setControls();
   poll();
   if (!pollTimer) pollTimer = setInterval(poll, 5000);
   if (!progressStarted) { progressStarted = true; tickProgress(); }
