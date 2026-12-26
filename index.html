@@ -4,8 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Spotify · Xeneon Widget</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<meta name="referrer" content="no-referrer">
 <style>
   /* Spotify widget · xeneon-widgets · black + white aesthetic, Spotify-green accent */
   *{box-sizing:border-box;margin:0;padding:0}
@@ -117,6 +116,20 @@
     font-family:var(--mono);font-size:clamp(8px,.9vmin,11px);color:var(--ink-dim);letter-spacing:.1em;text-transform:uppercase;
   }
   .status a{color:var(--green);cursor:pointer;margin-left:1em}
+
+  [hidden]{display:none!important}
+  .login{justify-content:safe center;overflow:auto;padding:12px 18px;gap:8px}
+  .login h1{font-size:clamp(20px,4vmin,42px)}
+  .login .steps{padding:12px;display:grid;gap:8px}
+  .login .steps input,.login .steps textarea{width:100%;margin:0}
+  .login .steps textarea{background:var(--card-2);color:var(--ink);border:1px solid var(--ink-faint);border-radius:4px;padding:9px;font-family:var(--mono);resize:vertical;font-size:12px}
+  .login .cta{display:inline-block;text-decoration:none;margin:0;padding:9px 15px;line-height:1.3;letter-spacing:.05em}
+  .login .steps .cta{color:#000}
+  .login .steps p{font-size:13px;line-height:1.4}
+  .auth-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .login .steps .secondary{background:var(--card-2);color:var(--ink);border:1px solid var(--ink-faint)}
+  #auth-message{color:#ffaaaa;overflow-wrap:anywhere}
+  #auth-message:empty{display:none}
 </style>
 </head>
 <body>
@@ -124,26 +137,37 @@
 <!-- LOGIN SCREEN -->
 <div class="login" id="login" hidden>
   <h1>Spotify on Xeneon</h1>
-  <p>A real Spotify control widget for your Corsair Xeneon Edge. 2-minute setup — one-time.</p>
-
-  <div class="steps">
-    <p style="color:var(--green);font-family:var(--mono);letter-spacing:.2em;text-transform:uppercase;font-size:.85em;margin-bottom:1em">Setup</p>
-    <ol>
-      <li>Go to <a href="https://developer.spotify.com/dashboard" target="_blank">developer.spotify.com/dashboard</a> (free, uses your Spotify account)</li>
-      <li>Click <strong>Create app</strong> — name it anything (e.g. "Xeneon Widget")</li>
-      <li>Under <strong>Redirect URIs</strong>, add this exact URL: <br><code id="redirect-uri-echo">loading…</code></li>
-      <li>Under <strong>Which API/SDKs are you planning to use?</strong>, check <strong>Web API</strong></li>
-       <li>This widget uses Authorization Code with PKCE. Do <strong>not</strong> add a Client Secret.</li>
-      <li>Save. Then copy your <strong>Client ID</strong> from the app settings.</li>
-      <li>Paste it here and click Connect:</li>
-    </ol>
-    <input type="text" id="client-id-input" placeholder="Paste Client ID here (looks like: 5f8a9b2c...)" />
-    <br><button class="cta" id="connect-btn" disabled>Connect to Spotify</button>
+  <div class="steps" id="setup">
+    <p>In your <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify Developer app</a>, register this exact redirect URI:</p>
+    <code id="redirect-uri-echo"></code>
+    <input type="text" id="client-id-input" aria-label="Spotify Client ID" placeholder="Spotify Client ID" autocomplete="off" spellcheck="false">
+    <button class="cta" id="connect-btn" disabled>Connect to Spotify</button>
+    <p>Sign in through Chrome or Edge, not inside the iCUE widget. A Client Secret is not needed.</p>
   </div>
-  <p style="font-size:clamp(10px,1.3vmin,13px);color:var(--ink-dim);margin-top:2vmin">
-    You need a Spotify <strong style="color:var(--green)">Premium</strong> account to control playback.<br/>
-    Free accounts can see what's playing but can't play/pause/skip via the API.
-  </p>
+  <div class="steps" id="handoff" hidden>
+    <p><strong>1. Open the sign-in link in Chrome or Edge.</strong> If the Open button is blocked, copy the link below into your regular browser.</p>
+    <input id="authorize-url" readonly aria-label="Spotify authorization URL">
+    <div class="auth-actions">
+      <a class="cta" id="open-auth" target="_blank" rel="noopener noreferrer">Open Spotify sign-in</a>
+      <button class="cta secondary" id="copy-auth">Copy link</button>
+    </div>
+    <p><strong>2. After authorization, copy the return link shown in your browser and paste it here.</strong> Keep this iCUE widget open.</p>
+    <textarea id="return-url" rows="2" aria-label="Spotify return link" placeholder="Paste return link here" autocomplete="off" spellcheck="false"></textarea>
+    <div class="auth-actions">
+      <button class="cta" id="finish-auth">Finish connecting</button>
+      <button class="cta secondary" id="restart-auth">Start over</button>
+    </div>
+  </div>
+  <p id="auth-message" role="status"></p>
+</div>
+<div class="login" id="callback" hidden>
+  <h1>Return to your widget</h1>
+  <div class="steps">
+    <p id="callback-message">Copy the return link below and paste it into the original iCUE widget's Finish connecting form. Do not share the link with anyone.</p>
+    <textarea id="callback-url" aria-label="Return link" rows="3" readonly></textarea>
+    <button class="cta" id="copy-return">Copy return link</button>
+    <p id="copy-status" role="status"></p>
+  </div>
 </div>
 
 <!-- PLAYER (hidden until authed) -->
@@ -176,6 +200,7 @@
   Spotify XENEON widget
   Authorization Code with PKCE (no Client Secret in browser code).
   Access/refresh tokens are stored in this browser's localStorage.
+  Pending PKCE verifier and state remain in memory in the original widget.
 */
 
 const SCOPES = [
@@ -184,7 +209,7 @@ const SCOPES = [
   "user-read-currently-playing"
 ].join(" ");
 
-const REDIRECT_URI = location.origin + location.pathname;
+const REDIRECT_URI = "https://20brendanjohnson22.github.io/spotify-widget/";
 const STORAGE = {
   clientId: "xw.spotify.clientId",
   accessToken: "xw.spotify.accessToken",
@@ -197,6 +222,9 @@ const STORAGE = {
 const $ = (id) => document.getElementById(id);
 let token = null;
 let refreshInProgress = null;
+let pending = null;
+let pollTimer = null;
+let progressStarted = false;
 
 function base64Url(bytes) {
   let binary = "";
@@ -220,12 +248,12 @@ function clearAuth() {
   localStorage.removeItem(STORAGE.accessToken);
   localStorage.removeItem(STORAGE.refreshToken);
   localStorage.removeItem(STORAGE.expires);
-  localStorage.removeItem(STORAGE.verifier);
-  localStorage.removeItem(STORAGE.state);
+  clearPendingAuth();
   token = null;
 }
 
 function clearPendingAuth() {
+  pending = null;
   localStorage.removeItem(STORAGE.verifier);
   localStorage.removeItem(STORAGE.state);
 }
@@ -254,8 +282,7 @@ async function loginWithSpotify(clientId) {
   const challenge = await createCodeChallenge(verifier);
   const state = randomString(32);
 
-  localStorage.setItem(STORAGE.verifier, verifier);
-  localStorage.setItem(STORAGE.state, state);
+  pending = {clientId, verifier, state, created: Date.now()};
 
   const params = new URLSearchParams({
     client_id: clientId,
@@ -267,11 +294,11 @@ async function loginWithSpotify(clientId) {
     code_challenge: challenge
   });
 
-  location.href = "https://accounts.spotify.com/authorize?" + params.toString();
+  return "https://accounts.spotify.com/authorize?" + params.toString();
 }
 
 async function exchangeCodeForToken(code, clientId) {
-  const verifier = localStorage.getItem(STORAGE.verifier);
+  const verifier = pending?.verifier;
   if (!verifier) {
     throw new Error("The sign-in verifier is missing. Please connect to Spotify again.");
   }
@@ -360,7 +387,7 @@ async function ensureFreshToken() {
 }
 
 async function sp(path, opts = {}, retry = true) {
-  if (!token) {
+  if (!token || Number(localStorage.getItem(STORAGE.expires) || 0) <= Date.now() + 60000) {
     const ok = await ensureFreshToken();
     if (!ok) throw new Error("Connect to Spotify first.");
   }
@@ -389,36 +416,84 @@ async function sp(path, opts = {}, retry = true) {
   return contentType.includes("json") ? response.json() : null;
 }
 
+async function copyField(field, status) {
+  field.focus();
+  field.select();
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard not available");
+    await navigator.clipboard.writeText(field.value);
+    status.textContent = "Copied.";
+  } catch {
+    status.textContent = "Link selected. Press Ctrl+C to copy it.";
+  }
+}
+
 function showLogin(message = "") {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   $("login").hidden = false;
   $("player").hidden = true;
+  $("callback").hidden = true;
+  $("setup").hidden = false;
+  $("handoff").hidden = true;
+  $("logout-link").style.display = "none";
   $("redirect-uri-echo").textContent = REDIRECT_URI;
-
-  const savedId = localStorage.getItem(STORAGE.clientId) || "";
-  $("client-id-input").value = savedId;
-
+  $("auth-message").textContent = message;
   const btn = $("connect-btn");
   const input = $("client-id-input");
-  const check = () => { btn.disabled = input.value.trim().length < 16; };
+  input.value = localStorage.getItem(STORAGE.clientId) || "";
+  const check = () => { btn.disabled = !/^[a-f0-9]{32}$/i.test(input.value.trim()); };
   input.oninput = check;
   check();
 
-  if (message) setErr(message);
-
   btn.onclick = async () => {
-    const id = input.value.trim();
-    if (!id) return;
     btn.disabled = true;
-    btn.textContent = "CONNECTING…";
+    btn.textContent = "Preparing sign-in…";
+    $("auth-message").textContent = "";
     try {
-      await loginWithSpotify(id);
+      const url = await loginWithSpotify(input.value.trim());
+      $("authorize-url").value = url;
+      $("open-auth").href = url;
+      $("return-url").value = "";
+      $("setup").hidden = true;
+      $("handoff").hidden = false;
     } catch (error) {
-      setErr(error.message);
-      btn.textContent = "CONNECT TO SPOTIFY";
+      $("auth-message").textContent = error.message;
+    } finally {
+      btn.textContent = "Connect to Spotify";
       check();
     }
   };
 }
+
+$("copy-auth").onclick = () => copyField($("authorize-url"), $("auth-message"));
+$("copy-return").onclick = () => copyField($("callback-url"), $("copy-status"));
+$("restart-auth").onclick = () => {clearPendingAuth(); showLogin();};
+$("finish-auth").onclick = async () => {
+  const btn = $("finish-auth");
+  btn.disabled = true;
+  $("auth-message").textContent = "Connecting…";
+  try {
+    if (!pending || Date.now() - pending.created > 15 * 60 * 1000) throw new Error("This sign-in expired. Start over.");
+    let callback;
+    try { callback = new URL($("return-url").value.trim()); }
+    catch { throw new Error("Paste the full return link from your browser."); }
+    const expected = new URL(REDIRECT_URI);
+    if (callback.origin !== expected.origin || callback.pathname !== expected.pathname || callback.hash) throw new Error("The return link does not match the registered widget URL.");
+    const params = callback.searchParams;
+    if (params.get("state") !== pending.state) throw new Error("This link belongs to a different sign-in. Use the original link or start over.");
+    if (params.has("error")) throw new Error("Spotify did not authorize the app. Start over and approve access.");
+    const code = params.get("code");
+    if (!code) throw new Error("The return link is missing the authorization code.");
+    await exchangeCodeForToken(code, pending.clientId);
+    $("return-url").value = "";
+    $("authorize-url").value = "";
+    $("open-auth").removeAttribute("href");
+    $("auth-message").textContent = "";
+    startPlayer();
+  } catch (error) {
+    $("auth-message").textContent = error.message;
+  } finally { btn.disabled = false; }
+};
 
 function showPlayer() {
   $("login").hidden = true;
@@ -451,6 +526,8 @@ async function poll() {
   try {
     const data = await sp("/me/player");
     if (!data || !data.item) {
+      progressMs = durationMs = lastPollAt = 0;
+      isPlaying = false;
       $("kicker").textContent = "Not playing";
       $("track").textContent = "—";
       $("artist").textContent = "—";
@@ -472,13 +549,14 @@ async function poll() {
     $("album").textContent = item.album?.name || "";
 
     const imageUrl = item.album?.images?.[0]?.url;
-    if (imageUrl) $("art").style.backgroundImage = `url("${imageUrl}")`;
+    $("art").style.backgroundImage = imageUrl ? `url("${imageUrl}")` : "";
 
     durationMs = item.duration_ms || 0;
     progressMs = data.progress_ms || 0;
     isPlaying = Boolean(data.is_playing);
     lastPollAt = Date.now();
 
+    $("bar").style.width = (durationMs ? Math.min(100, progressMs / durationMs * 100) : 0) + "%";
     $("t-cur").textContent = fmtTime(progressMs);
     $("t-tot").textContent = fmtTime(durationMs);
     $("device-name").textContent = data.device?.name || "—";
@@ -531,65 +609,37 @@ $("logout-link").onclick = () => {
   location.reload();
 };
 
-async function init() {
-  $("redirect-uri-echo").textContent = REDIRECT_URI;
-
-  const params = new URLSearchParams(location.search);
-  const returnedCode = params.get("code");
-  const returnedState = params.get("state");
-  const returnedError = params.get("error");
-
-  if (returnedCode || returnedError) {
-    const expectedState = localStorage.getItem(STORAGE.state);
-    const clientId = localStorage.getItem(STORAGE.clientId);
-
-    // Remove the authorization code from the visible URL as soon as possible.
-    history.replaceState(null, "", location.pathname + location.hash);
-
-    if (returnedError) {
-      clearPendingAuth();
-      showLogin("Spotify authorization was not completed: " + returnedError);
-      return;
-    }
-
-    if (!expectedState || !returnedState || returnedState !== expectedState) {
-      clearPendingAuth();
-      showLogin("Spotify sign-in state check failed. Please connect again.");
-      return;
-    }
-
-    if (!clientId) {
-      clearPendingAuth();
-      showLogin("Client ID is missing. Please connect again.");
-      return;
-    }
-
-    try {
-      await exchangeCodeForToken(returnedCode, clientId);
-    } catch (error) {
-      clearPendingAuth();
-      showLogin(error.message);
-      return;
-    }
-  }
-
-  try {
-    const ready = await ensureFreshToken();
-    if (!ready) {
-      showLogin();
-      return;
-    }
-
-    showPlayer();
-    await poll();
-    setInterval(poll, 5000);
-    tickProgress();
-  } catch (error) {
-    clearAuth();
-    showLogin(error.message);
-  }
+function startPlayer() {
+  showPlayer();
+  poll();
+  if (!pollTimer) pollTimer = setInterval(poll, 5000);
+  if (!progressStarted) { progressStarted = true; tickProgress(); }
 }
 
+async function init() {
+  const params = new URLSearchParams(location.search);
+  if (params.has("code") || params.has("error")) {
+    // This tab never exchanges the code. The original widget holds the verifier.
+    const returnLink = new URL(REDIRECT_URI);
+    for (const key of ["code", "state", "error"]) {
+      if (params.has(key)) returnLink.searchParams.set(key, params.get(key));
+    }
+    history.replaceState(null, "", location.pathname);
+    $("login").hidden = true;
+    $("player").hidden = true;
+    $("callback").hidden = false;
+    $("callback-url").value = returnLink.toString();
+    if (params.has("error")) $("callback-message").textContent = "Spotify returned an authorization error. Return to the widget and start over.";
+    return;
+  }
+  try {
+    if (await ensureFreshToken()) startPlayer();
+    else showLogin();
+  } catch (error) {
+    try {clearAuth(); showLogin(error.message);}
+    catch { $("login").hidden = false; $("auth-message").textContent = "Browser storage is unavailable. iCUE must allow storage for the hosted widget."; }
+  }
+}
 init();
 </script>
 </body>
