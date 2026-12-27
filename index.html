@@ -230,6 +230,8 @@
   .song-menu-list .search-result:disabled .search-play{color:var(--green)}
   .library-feedback{font:500 12px var(--mono);color:var(--green);overflow-wrap:anywhere}
   .library-feedback:empty{display:none}
+  .cooldown-banner{position:absolute;top:4px;right:8px;z-index:9;max-width:calc(100% - 16px);background:#292319;color:#f9d58d;border:1px solid #7b673b;border-radius:7px;padding:6px 10px;font:600 12px var(--sans);pointer-events:none;overflow-wrap:anywhere}
+  .search-toggle:disabled,.btn:disabled{opacity:.48;cursor:default}
   @media(max-height:330px){.song-menu{padding:8px;gap:6px}.song-menu .search-head h1{font-size:18px}.mode-toggle{padding:5px 9px;min-height:30px}}
   @media(max-width:620px){.home-body{grid-template-columns:1fr;overflow-y:auto}.home-section{overflow:visible}.home-head{gap:5px}.home-head .search-toggle{font-size:12px;padding:7px 10px}.home-panel{gap:7px}}
   @media(max-height:330px){.shell{gap:2vmin}.slider{height:27px}.meta{gap:4px}.controls{margin-top:0}.volume-row{gap:7px}.home-panel{gap:6px;padding:8px}.home-head h1{font-size:18px}}
@@ -394,15 +396,17 @@
   </div>
   <div class="song-actions" id="song-menu-actions" hidden>
     <button type="button" class="search-toggle like-button" id="song-menu-like">♡ Add to Liked Songs</button>
+    <button type="button" class="search-toggle" id="song-menu-check">Check like status</button>
   </div>
   <p class="search-status" id="song-menu-status" role="status"></p>
   <p class="library-feedback" id="song-menu-feedback" role="status"></p>
   <div class="song-menu-list" id="song-menu-list"></div>
   <button class="search-toggle load-more" id="song-menu-more" type="button" hidden>Load more playlists</button>
 </section>
+<div id="cooldown-banner" class="cooldown-banner" role="status" hidden></div>
 <div class="err" id="err" hidden></div>
 <div class="status">
-  <span id="status-text">—</span> <span>v9</span>
+  <span id="status-text">—</span> <span>v10</span>
   <a id="logout-link" style="display:none">logout</a>
 </div>
 
@@ -443,7 +447,68 @@ const STORAGE = {
 const $ = (id) => document.getElementById(id);
 let token = null;
 let refreshInProgress = null;
-let rateLimitUntil = 0;
+// Persist server-requested cooldowns across widget refreshes and browser tabs.
+const COOLDOWN_KEY="xw.spotify.cooldowns.v10";
+let localCooldowns={}, requestTurn=Promise.resolve(), lastRequestStart=0;
+let playbackRefreshTimer=null, playbackSettling=false, fallbackAt=0, lastPollAttemptAt=0, cooldownDisplay="";
+const apiCache=new Map();
+function cooldowns() {
+  let stored={};
+  try {stored=JSON.parse(localStorage.getItem(COOLDOWN_KEY)||"{}")||{};}catch{}
+  const merged={};
+  for(const source of [localCooldowns,stored])for(const [key,value] of Object.entries(source)) {
+    if(value && Number.isFinite(value.until) && value.until>Date.now() &&
+      (!merged[key] || value.until>merged[key].until))merged[key]=value;
+  }
+  return merged;
+}
+function cooldownFor(path) {
+  const all=cooldowns(), endpoint=path.split("?")[0];
+  return [all.global,all[endpoint]].filter(Boolean).sort((a,b)=>b.until-a.until)[0]||null;
+}
+function cooldownText(block) {
+  const seconds=Math.max(1,Math.ceil((block.until-Date.now())/1000));
+  const wait=seconds>=3600?Math.ceil(seconds/3600)+"h":seconds>=60?Math.ceil(seconds/60)+"m":seconds+"s";
+  return "Spotify "+(block.quota?"quota reached":"cooldown")+" · "+wait+" remaining";
+}
+function cooldownError(block) {
+  const error=new Error(cooldownText(block));error.status=429;error.reason=block.quota?"QUOTA_EXCEEDED":null;return error;
+}
+function rememberCooldown(path, response, reason) {
+  const quota=reason==="QUOTA_EXCEEDED";
+  const key=quota?path.split("?")[0]:"global";
+  const raw=response.headers?.get("Retry-After");
+  const seconds=raw!=null && raw!=="" && Number.isFinite(Number(raw)) && Number(raw)>=0 ? Math.max(1,Number(raw)) : quota?3600:120;
+  const all=cooldowns(), block={until:Date.now()+(seconds+1)*1000,quota};
+  if(!all[key] || all[key].until<block.until)all[key]=block;
+  localCooldowns=all;
+  try {localStorage.setItem(COOLDOWN_KEY,JSON.stringify(all));}catch{}
+  updateCooldownBanner();
+  return all[key];
+}
+function updateCooldownBanner() {
+  const all=cooldowns();
+  const entries=Object.entries(all).sort((a,b)=>b[1].until-a[1].until);
+  const banner=$("cooldown-banner");
+  const active=all.global?["global",all.global]:entries[0];
+  const message=active?cooldownText(active[1])+(active[0]==="global"?" · requests paused":" · affected feature paused"):"";
+  banner.hidden=!message;banner.textContent=message;
+  const signature=Object.keys(all).sort().join(",");
+  if(signature!==cooldownDisplay){cooldownDisplay=signature;setControls();}
+}
+async function reserveRequest(path) {
+  // Pace starts instead of issuing simultaneous bursts. Never replay blocked writes.
+  const previous=requestTurn;
+  let release;requestTurn=new Promise(resolve=>{release=resolve;});
+  await previous;
+  try {
+    let block=cooldownFor(path);if(block)throw cooldownError(block);
+    const delay=Math.max(0,400-(Date.now()-lastRequestStart));
+    if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+    block=cooldownFor(path);if(block)throw cooldownError(block);
+    lastRequestStart=Date.now();
+  } finally {release();}
+}
 let pending = null;
 let pollTimer = null;
 let progressStarted = false;
@@ -473,7 +538,8 @@ function clearAuth() {
   localStorage.removeItem(STORAGE.scopes);
   clearPendingAuth();
   token = null;
-  ++librarySession; likedCache.clear(); likedChecks.clear(); currentSong=null;
+  ++librarySession; likedCache.clear(); likedChecks.clear(); apiCache.clear(); currentSong=null;
+  if(playbackRefreshTimer)clearTimeout(playbackRefreshTimer);playbackRefreshTimer=null;playbackSettling=false;
   ++songMenuGeneration; menuSong=null;
 }
 
@@ -614,12 +680,17 @@ async function ensureFreshToken() {
 }
 
 async function sp(path, opts = {}, retry = true) {
-  if (Date.now() < rateLimitUntil) throw new Error("Spotify rate limit: try again in " + Math.ceil((rateLimitUntil-Date.now())/1000) + " seconds.");
+  const method=(opts.method||"GET").toUpperCase();
+  const cacheable=method==="GET" && (path==="/me" || path.startsWith("/me/playlists?"));
+  const cached=cacheable?apiCache.get(path):null;
+  if(cached && Date.now()-cached.at<120000)return cached.data;
+  const blocked=cooldownFor(path);if(blocked)throw cooldownError(blocked);
   if (!token || Number(localStorage.getItem(STORAGE.expires) || 0) <= Date.now() + 60000) {
     const ok = await ensureFreshToken();
     if (!ok) throw new Error("Connect to Spotify first.");
   }
 
+  await reserveRequest(path);
   const response = await fetch("https://api.spotify.com/v1" + path, {
     ...opts,
     headers: {
@@ -638,12 +709,9 @@ async function sp(path, opts = {}, retry = true) {
   if (!response.ok) {
     const body = await response.text();
     let message = body || response.statusText;
-    try { message = JSON.parse(body).error?.message || message; } catch {}
-    if (response.status === 429) {
-      const seconds = Math.max(1, Number(response.headers.get("Retry-After")) || 30);
-      rateLimitUntil = Date.now() + seconds * 1000;
-      message = "Spotify rate limit: try again in " + seconds + " seconds.";
-    }
+    let reason=null;
+    try {const error=JSON.parse(body).error;message=error?.message||message;reason=error?.reason||null;} catch {}
+    if(response.status===429)throw cooldownError(rememberCooldown(path,response,reason));
     const error = new Error(response.status + ": " + message);
     error.status = response.status;
     throw error;
@@ -651,12 +719,18 @@ async function sp(path, opts = {}, retry = true) {
 
   // Playback commands report success via HTTP status, not required JSON.
   // Do not decode a successful PUT/POST/DELETE as track metadata.
-  const method = (opts.method || "GET").toUpperCase();
-  if (method !== "GET") return null;
+  if (method !== "GET") {
+    if(path.startsWith("/playlists/"))for(const key of apiCache.keys())if(key.startsWith("/me/playlists?"))apiCache.delete(key);
+    return null;
+  }
 
   const body = await response.text();
   if (!body.trim()) return null;
-  try { return JSON.parse(body); }
+  try {
+    const data=JSON.parse(body);
+    if(cacheable)apiCache.set(path,{data,at:Date.now()});
+    return data;
+  }
   catch { throw new Error("Spotify " + path.split("?")[0] + " returned non-JSON data (HTTP " + response.status + ")."); }
 }
 
@@ -795,18 +869,20 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function setControls() {
   const restricted = device?.is_restricted === true;
+  const playerBlocked=!!cooldownFor("/me/player") || playbackSettling;
   const pauseOrResume = isPlaying ? "pausing" : "resuming";
   const choices = [["play",pauseOrResume],["next","skipping_next"],["prev","skipping_prev"]];
   for (const [id, action] of choices) {
     const btn = $(id);
-    btn.disabled = commandInProgress || !playbackKnown || restricted || disallows[action] === true;
+    const commandPath=id==="play"?(isPlaying?"/me/player/pause":"/me/player/play"):id==="next"?"/me/player/next":"/me/player/previous";
+    btn.disabled = !!cooldownFor(commandPath) || playerBlocked || commandInProgress || !playbackKnown || restricted || disallows[action] === true;
     if (restricted || disallows[action] === true) btn.title = "Unavailable in this Spotify playback context";
     else btn.title = id === "play" ? (isPlaying ? "Pause" : "Play") : (id === "next" ? "Next" : "Previous");
   }
   $("play").textContent = isPlaying ? "⏸" : "▶";
   const shuffle=$("shuffle"), repeat=$("repeat");
-  shuffle.disabled=commandInProgress || !playbackKnown || !device || restricted || shuffleState===null || !!disallows.toggling_shuffle;
-  repeat.disabled=commandInProgress || !playbackKnown || !device || restricted || nextRepeat()===null;
+  shuffle.disabled=playerBlocked || !!cooldownFor("/me/player/shuffle") || commandInProgress || !playbackKnown || !device || restricted || shuffleState===null || !!disallows.toggling_shuffle;
+  repeat.disabled=playerBlocked || !!cooldownFor("/me/player/repeat") || commandInProgress || !playbackKnown || !device || restricted || nextRepeat()===null;
   shuffle.textContent="⤨ Shuffle: "+(shuffleState===null?"—":shuffleState?"On":"Off");
   repeat.textContent="↻ Loop: "+({off:"Off",context:"All",track:"One"}[repeatState] || "—");
   shuffle.setAttribute("aria-pressed",String(shuffleState===true));
@@ -818,12 +894,16 @@ function setControls() {
 }
 
 async function poll() {
+  const block=cooldownFor("/me/player");
+  if(block){updateCooldownBanner();return;}
   if (pollInProgress) return pollInProgress;
+  lastPollAttemptAt=Date.now();
   pollInProgress = (async () => {
     try {
       // Explicitly request podcast episodes as well as music.
       let data = await sp("/me/player?additional_types=track,episode");
-      if (!data?.item) {
+      if (!data?.item && Date.now()-fallbackAt>=30000 && !cooldownFor("/me/player/currently-playing")) {
+        fallbackAt=Date.now();
         // Some contexts return metadata only on the currently-playing endpoint.
         try {
           const current = await sp("/me/player/currently-playing?additional_types=track,episode");
@@ -871,8 +951,12 @@ async function poll() {
       $("device-name").textContent = device?.name || (playbackKnown ? "Active device" : "No device");
       $("status-text").textContent = !playbackKnown ? "Idle" : !item ? "Metadata unavailable" : (isPlaying ? "Live · Spotify" : "Paused");
       setControls();
-      if(currentSong && hasWriteScopes()) void checkLiked(currentSong.uri);
+      // No background library/contains calls. Liked status is learned from explicit actions or Liked Songs.
     } catch (error) {
+      if(error.status===429){
+        $("status-text").textContent="Spotify cooldown";
+        setControls();updateCooldownBanner();return;
+      }
       currentSong=null;
       playbackKnown = false;
       isPlaying = false;
@@ -886,6 +970,28 @@ async function poll() {
   finally { pollInProgress = null; }
 }
 
+async function pollForCommand() {
+  const block=cooldownFor("/me/player");
+  if(block)throw cooldownError(block);
+  if(pollInProgress)return pollInProgress;
+  if(!playbackKnown || Date.now()-lastPollAt>5000)await poll();
+  const after=cooldownFor("/me/player");if(after)throw cooldownError(after);
+}
+function schedulePlaybackRefresh() {
+  if(playbackRefreshTimer)clearTimeout(playbackRefreshTimer);
+  playbackSettling=true;setControls();
+  playbackRefreshTimer=setTimeout(async()=>{
+    playbackRefreshTimer=null;
+    try {if(!cooldownFor("/me/player") && !commandInProgress)await poll();}
+    finally {playbackSettling=false;setControls();}
+  },1300);
+}
+function regularPlaybackPoll() {
+  // Scheduled reads never compete with commands or a post-command confirmation.
+  if(!commandInProgress && !playbackSettling && !cooldownFor("/me/player") &&
+    Date.now()-lastPollAttemptAt>=(isPlaying?12000:25000))void poll();
+  updateCooldownBanner();
+}
 function actualProgress() {
   return Math.max(0, durationMs ? Math.min(durationMs, progressMs + (isPlaying && lastPollAt ? Date.now()-lastPollAt : 0)) : progressMs);
 }
@@ -901,8 +1007,8 @@ function volumeAllowed() {
 }
 function syncSliders() {
   const seek = $("seek-range"), volume = $("volume-range");
-  seek.disabled = commandInProgress || !seekAllowed();
-  volume.disabled = commandInProgress || !volumeAllowed();
+  seek.disabled = playbackSettling || !!cooldownFor("/me/player") || !!cooldownFor("/me/player/seek") || commandInProgress || !seekAllowed();
+  volume.disabled = playbackSettling || !!cooldownFor("/me/player") || !!cooldownFor("/me/player/volume") || commandInProgress || !volumeAllowed();
   seek.title = seekAllowed() ? "Drag or tap to seek" : "Seeking unavailable for this Spotify content";
   volume.title = volumeAllowed() ? "Drag or tap to set volume" : "Volume control unavailable on this device";
   if (!seekDraft) {
@@ -961,7 +1067,7 @@ function wireSlider(kind) {
     commandInProgress = true;
     setControls();
     try {
-      await poll();
+      await pollForCommand();
       if (!playbackKnown || !device || device.is_restricted ||
           (draft.deviceId && draft.deviceId !== device.id) ||
           (kind === "seek" && (!seekAllowed() || draft.uri !== currentTrackUri)) ||
@@ -986,7 +1092,7 @@ function wireSlider(kind) {
       setErr("");
     } catch(error) {setErr(error.message);}
     finally {
-      putDraft(null);commandInProgress=false;setControls();setTimeout(poll,600);
+      putDraft(null);commandInProgress=false;setControls();schedulePlaybackRefresh();
     }
   };
   el.onchange = () => {
@@ -1003,12 +1109,12 @@ wireSlider("seek");
 wireSlider("volume");
 
 async function runCommand(id) {
-  if (commandInProgress) return;
+  if (commandInProgress || playbackSettling) return;
   commandInProgress = true;
   setControls();
   try {
     // Refresh before choosing pause or resume so the command is not stale.
-    await poll();
+    await pollForCommand();
     if (!playbackKnown) throw new Error("Spotify has not reported an active playback session.");
     const action = id === "play" ? (isPlaying ? "pausing" : "resuming") : id === "next" ? "skipping_next" : "skipping_prev";
     if (device?.is_restricted || disallows[action]) throw new Error("Spotify does not allow this action in the current playback context.");
@@ -1027,6 +1133,7 @@ async function runCommand(id) {
       let confirmed = false;
       for (const delay of [450, 850]) {
         await sleep(delay);
+        if(cooldownFor("/me/player"))break;
         await poll();
         if (playbackKnown && isPlaying === desiredPlaying &&
             (!expectedDeviceId || device?.id === expectedDeviceId)) {
@@ -1042,7 +1149,7 @@ async function runCommand(id) {
     // Actual server state remains authoritative even when a command fails.
     commandInProgress = false;
     setControls();
-    setTimeout(poll, 500);
+    schedulePlaybackRefresh();
   }
 }
 $("play").onclick = () => runCommand("play");
@@ -1050,10 +1157,10 @@ $("next").onclick = () => runCommand("next");
 $("prev").onclick = () => runCommand("prev");
 
 async function runPlaybackMode(kind) {
-  if(commandInProgress) return;
+  if(commandInProgress || playbackSettling) return;
   commandInProgress=true;setControls();
   try {
-    await poll();
+    await pollForCommand();
     if(!playbackKnown || !device || device.is_restricted) throw new Error("No controllable Spotify device.");
     const desired=kind==="shuffle" ? (shuffleState===null || disallows.toggling_shuffle ? null : !shuffleState) : nextRepeat();
     if(desired===null) throw new Error("Spotify does not allow this playback mode here.");
@@ -1064,7 +1171,7 @@ async function runPlaybackMode(kind) {
       if(error.status!==403)throw error;
       let confirmed=false;
       for(const delay of [450,850]) {
-        await sleep(delay);await poll();
+        await sleep(delay);if(cooldownFor("/me/player"))break;await poll();
         if(playbackKnown && (!expectedDevice || device?.id===expectedDevice) &&
           (kind==="shuffle"?shuffleState:repeatState)===desired) {confirmed=true;break;}
       }
@@ -1073,7 +1180,7 @@ async function runPlaybackMode(kind) {
     if(kind==="shuffle")shuffleState=desired;else repeatState=desired;
     setErr("");
   } catch(error) {setErr(error.message);}
-  finally {commandInProgress=false;setControls();setTimeout(poll,600);}
+  finally {commandInProgress=false;setControls();schedulePlaybackRefresh();}
 }
 $("shuffle").onclick=()=>runPlaybackMode("shuffle");
 $("repeat").onclick=()=>runPlaybackMode("repeat");
@@ -1216,12 +1323,12 @@ async function submitSearch() {
 }
 
 async function playSelectedTrack(track,button) {
-  if (selectingTrack || commandInProgress) return;
+  if (selectingTrack || commandInProgress || playbackSettling) return;
   selectingTrack = true; commandInProgress = true;
   setControls(); button.disabled = true;
   $("search-status").textContent = "Starting " + track.name + "…";
   try {
-    await poll();
+    await pollForCommand();
     if (!device?.id && !playbackKnown) throw new Error("Open Spotify and start playing on your desktop first.");
     if (device?.is_restricted) throw new Error("This Spotify device does not allow API controls.");
     const expectedDevice = device?.id;
@@ -1241,7 +1348,7 @@ async function playSelectedTrack(track,button) {
     $("search-status").textContent = error.message;
   } finally {
     selectingTrack = false; commandInProgress = false; button.disabled = false;
-    setControls(); setTimeout(poll,500);
+    setControls(); schedulePlaybackRefresh();
   }
 }
 
@@ -1325,22 +1432,24 @@ function syncSongActions() {
   const like=$("like-current"),add=$("add-current");
   const currentValid=trackPlayable(currentSong);
   const currentLiked=currentValid && hasWriteScopes() && likedKnown(currentSong.uri);
-  like.disabled=!currentValid || libraryWriteBusy || currentLiked;
+  like.disabled=!currentValid || libraryWriteBusy || currentLiked || !!cooldownFor("/me/library");
   add.disabled=!currentValid || libraryWriteBusy;
   like.textContent=currentLiked?"♥ Liked":"♡ Like";
+  like.title=currentLiked?"Saved to Liked Songs":"Save song; current status may be unknown";
   like.setAttribute("aria-pressed",String(!!currentLiked));
   const menuLike=$("song-menu-like");
   const menuLiked=!!menuSong && likedKnown(menuSong.uri);
-  menuLike.disabled=!menuSong || libraryWriteBusy || menuLiked;
+  menuLike.disabled=!menuSong || libraryWriteBusy || menuLiked || !!cooldownFor("/me/library");
+  $("song-menu-check").disabled=!menuSong || libraryWriteBusy || !!cooldownFor("/me/library/contains") || !!(menuSong && likedChecks.has(menuSong.uri));
   menuLike.textContent=menuLiked?"♥ In Liked Songs":"♡ Add to Liked Songs";
   menuLike.setAttribute("aria-pressed",String(menuLiked));
   $("song-menu-close").disabled=libraryWriteBusy;
-  for(const row of menuPlaylistRows) row.button.disabled=libraryWriteBusy || menuAdded.has(row.uri);
+  for(const row of menuPlaylistRows) row.button.disabled=libraryWriteBusy || menuAdded.has(row.uri) || !!cooldownFor("/playlists/"+row.uri.split(":")[2]+"/items");
 }
 async function checkLiked(uri) {
   if(!songUri(uri) || !hasWriteScopes())return;
   const before=likedCache.get(uri), now=Date.now();
-  if(before && now-before.at<60000)return;
+  if(before && now-before.at<900000){reportLibrary(before.liked===true?"Already in Liked Songs.":before.liked===false?"Not in Liked Songs.":"Like status unavailable; you can still save the song.",true);return;}
   if(likedChecks.has(uri))return likedChecks.get(uri);
   const session=librarySession;
   const pendingCheck=(async()=>{
@@ -1348,16 +1457,18 @@ async function checkLiked(uri) {
       const result=await sp("/me/library/contains?uris="+encodeURIComponent(uri));
       if(session===librarySession && likedCache.get(uri)===before && Array.isArray(result) && typeof result[0]==="boolean") {
         likedCache.set(uri,{liked:result[0],at:Date.now()});
+        if(menuSong?.uri===uri)reportLibrary(result[0]?"Already in Liked Songs.":"Not in Liked Songs.",true);
       }
-    } catch {
+    } catch(error) {
+      if(menuSong?.uri===uri)reportLibrary(error.message,true);
       // Failure to read the heart does not prevent an explicit idempotent save.
-      if(session===librarySession && likedCache.get(uri)===before)likedCache.set(uri,{liked:before?.liked ?? null,at:Date.now()});
+      // Keep a previously confirmed value; a failed read is not a new cache entry.
     }
     if(session===librarySession)syncSongActions();
   })();
-  likedChecks.set(uri,pendingCheck);
+  likedChecks.set(uri,pendingCheck);syncSongActions();
   try {await pendingCheck;}
-  finally {if(likedChecks.get(uri)===pendingCheck)likedChecks.delete(uri);}
+  finally {if(likedChecks.get(uri)===pendingCheck)likedChecks.delete(uri);syncSongActions();}
 }
 function reportLibrary(message,menu) {
   if(menu) {$("song-menu-feedback").textContent=message;return;}
@@ -1400,7 +1511,7 @@ async function openSongMenu(track) {
   $("song-menu-feedback").textContent="";
   syncSongActions();
   if(!permitted)return;
-  await Promise.all([checkLiked(track.uri),loadMenuPlaylists(generation)]);
+  await loadMenuPlaylists(generation);
 }
 async function loadMenuPlaylists(generation=songMenuGeneration) {
   if(menuPlaylistLoading===generation || !menuSong || !hasWriteScopes())return;
@@ -1465,6 +1576,7 @@ async function addSongToPlaylist(track,playlist,button,icon,generation) {
 $("like-current").onclick=()=>currentSong && saveLikedSong(currentSong);
 $("add-current").onclick=()=>currentSong && openSongMenu(currentSong);
 $("song-menu-like").onclick=()=>menuSong && saveLikedSong(menuSong,true);
+$("song-menu-check").onclick=()=>menuSong && checkLiked(menuSong.uri);
 $("song-menu-more").onclick=()=>loadMenuPlaylists();
 $("song-menu-close").onclick=()=>{
   if(libraryWriteBusy)return;
@@ -1486,6 +1598,7 @@ function openHome() {
 $("home-open").onclick=openHome;
 $("home-close").onclick=()=>{homePanel.hidden=true;};
 $("home-refresh").onclick=()=>{
+  for(const key of apiCache.keys())if(key.startsWith("/me/playlists?"))apiCache.delete(key);
   if(!$("playlist-detail").hidden && selectedPlaylist)return openPlaylist(selectedPlaylist);
   if(!$("liked-detail").hidden)return openLiked();
   if(!$("podcast-detail").hidden && selectedShow)return openShow(selectedShow);
@@ -1607,6 +1720,7 @@ async function loadLiked(generation=likedGeneration) {
       const track=entry?.track;
       if(!trackPlayable(track))continue;
       const index=likedTracks.length;likedTracks.push(track);
+      likedCache.set(track.uri,{liked:true,at:Date.now()});
       appendLibraryRow($("liked-list"),track,trackSubtitle(track),track.album?.images?.[0]?.url,
         button=>playLibrary({track,uris:likedBatch(index),button,status:$("liked-status")}));
     }
@@ -1685,14 +1799,14 @@ async function loadEpisodes(generation=episodeGeneration) {
   finally {if(episodeLoading===generation){episodeLoading=null;$("episodes-more").disabled=false;}}
 }
 async function playLibrary({track=null,playlist=null,position=null,uris=null,episode=null,button,status}) {
-  if(commandInProgress)return;
+  if(commandInProgress || playbackSettling)return;
   if(track && !trackPlayable(track))return;
   if(episode && !/^spotify:episode:[A-Za-z0-9]+$/.test(episode.uri||""))return;
   if(uris && (!uris.length || !uris.every(uri=>/^spotify:track:[A-Za-z0-9]+$/.test(uri))))return;
   commandInProgress=true;button.disabled=true;setControls();
   status.textContent="Starting "+(track?.name || episode?.name || playlist?.name || "playback")+"…";
   try {
-    await poll();
+    await pollForCommand();
     if(!device?.id && !playbackKnown)throw new Error("Open Spotify and start playback on your desktop first.");
     if(device?.is_restricted)throw new Error("This Spotify device does not allow API controls.");
     const expectedDevice=device?.id, target=expectedDevice?"?device_id="+encodeURIComponent(expectedDevice):"";
@@ -1707,7 +1821,7 @@ async function playLibrary({track=null,playlist=null,position=null,uris=null,epi
     homePanel.hidden=true;setErr("");
     status.textContent="Playback started.";
   } catch(error) {status.textContent=error.message;}
-  finally {commandInProgress=false;button.disabled=false;setControls();setTimeout(poll,600);}
+  finally {commandInProgress=false;button.disabled=false;setControls();schedulePlaybackRefresh();}
 }
 
 $("logout-link").onclick = () => {
@@ -1719,7 +1833,8 @@ function startPlayer() {
   showPlayer();
   setControls();
   poll();
-  if (!pollTimer) pollTimer = setInterval(poll, 5000);
+  updateCooldownBanner();
+  if (!pollTimer) pollTimer = setInterval(regularPlaybackPoll, 1000);
   if (!progressStarted) { progressStarted = true; tickProgress(); }
 }
 
